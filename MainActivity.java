@@ -29,7 +29,7 @@ public class MainActivity extends Activity {
         ScrollView scroll=new ScrollView(this);scroll.setFillViewport(true);scroll.setBackgroundColor(BG);
         root=group();root.setPadding(dp(16),dp(16),dp(16),dp(20));scroll.addView(root);setContentView(scroll);
         LinearLayout header=group();header.setPadding(dp(20),dp(22),dp(20),dp(20));header.setBackground(bg(NAVY,18));add(root,header,12);
-        add(header,text("PHONE SHIELD  /  1.2",12,0xff8ce4d2,true),9);add(header,text("폰쉴드",32,Color.WHITE,true),4);add(header,text("스마트폰 보안 점검센터",16,0xffd7e4f2,false),15);
+        add(header,text("PHONE SHIELD  /  1.2.1",12,0xff8ce4d2,true),9);add(header,text("폰쉴드",32,Color.WHITE,true),4);add(header,text("스마트폰 보안 점검센터",16,0xffd7e4f2,false),15);
         summary=text("검사 준비 중",19,Color.WHITE,true);add(header,summary,9);lastScan=text("",12,0xffd7e4f2,false);add(header,lastScan,12);refreshLastScan();scanButton=button("지금 전체 점검",GREEN,this::scan);add(header,scanButton,0);
         LinearLayout m=card();add(m,text("자동 점검",20,INK,true),7);monitorStatus=text("",14,MUTED,false);add(m,monitorStatus,9);
         monitorButton=button("자동 점검 시작",GREEN,this::toggleMonitor);add(m,monitorButton,7);add(m,text("약 1시간 간격의 예약 검사입니다. OS 절전 정책에 따라 지연될 수 있습니다. 실시간 차단 기능은 아닙니다.",12,MUTED,false),0);
@@ -60,8 +60,26 @@ public class MainActivity extends Activity {
     void scan(){if(running)return;running=true;scanButton.setEnabled(false);summary.setText("기기 보안 점검 중…");new Thread(()->{
         Scan.Result r=Scan.run(this);runOnUiThread(()->{if(isFinishing()||isDestroyed())return;running=false;scanButton.setEnabled(true);render(r);});}).start();}
     void refreshLastScan(){long last=getSharedPreferences(MonitorJob.PREF,0).getLong("lastManual",0);int count=getSharedPreferences(MonitorJob.PREF,0).getInt("lastManualWarnings",0);boolean incomplete=getSharedPreferences(MonitorJob.PREF,0).getBoolean("lastManualIncomplete",false);lastScan.setText(last==0?"이전 수동 점검 기록 없음":"최근 수동 점검: "+DateFormat.getDateTimeInstance().format(new Date(last))+" · 확인 필요 "+count+"개"+(incomplete?" · 일부 미완료":""));}
-    void render(Scan.Result r){getSharedPreferences(MonitorJob.PREF,0).edit().putLong("lastManual",System.currentTimeMillis()).putInt("lastManualWarnings",r.warnings()).putBoolean("lastManualIncomplete",r.incomplete).apply();refreshLastScan();summary.setText("우선 점검 앱 "+r.high+"개 / 추가 확인 앱 "+r.review+"개\n전체 확인 필요 "+r.warnings()+"개\n일반 설치 앱 "+r.apps+"개 검사"+(r.incomplete?" · 일부 미완료":""));results.removeAllViews();add(results,text("상세 점검 결과",21,INK,true),10);
-        r.findings.sort((a,b)->{ int x=a.title.startsWith("우선 점검")?2:a.warning?1:0; int y=b.title.startsWith("우선 점검")?2:b.warning?1:0; return Integer.compare(y,x); });
-        for(Scan.Finding f:r.findings){LinearLayout c=group();c.setPadding(dp(15),dp(13),dp(15),dp(13));c.setBackground(bg(Color.WHITE,12));add(results,c,8);add(c,text((f.warning?"확인 필요  ·  ":"정보  ·  ")+f.title,15,f.warning?AMBER:GREEN,true),5);add(c,text(f.detail,13,MUTED,false),f.action==null?0:7);if(f.action!=null)add(c,button("관련 설정 열기",NAVY,()->open(f.action)),0);}
+    int findingGroup(Scan.Finding f){return f.title.startsWith("우선 점검")?0:f.title.startsWith("추가 확인")?1:f.warning?2:3;}
+    void render(Scan.Result r){
+        getSharedPreferences(MonitorJob.PREF,0).edit().putLong("lastManual",System.currentTimeMillis())
+            .putInt("lastManualWarnings",r.warnings()).putBoolean("lastManualIncomplete",r.incomplete).apply();
+        refreshLastScan();
+        summary.setText("앱 경고 "+(r.high+r.review)+"개 (우선 "+r.high+" · 추가 "+r.review+")"
+            +"\n기기 설정 확인 "+r.settingsWarnings()+"개 · 앱 참고 "+r.info+"개"
+            +"\n앱 "+r.apps+"개 점검"+(r.incomplete?" · 일부 확인 불가":""));
+        results.removeAllViews();
+        r.findings.sort(java.util.Comparator.comparingInt(this::findingGroup));
+        String[] sections={"우선 점검 앱","추가 확인 앱","기기 설정 확인","참고 정보"};
+        int group=-1;
+        for(Scan.Finding f:r.findings){
+            int next=findingGroup(f);
+            if(next!=group){group=next;add(results,text(sections[group],21,INK,true),10);}
+            LinearLayout c=group();c.setPadding(dp(15),dp(13),dp(15),dp(13));c.setBackground(bg(Color.WHITE,12));add(results,c,8);
+            String title=f.title.replaceFirst("^(우선 점검|추가 확인|앱 참고) · ","");
+            add(c,text(title,15,f.warning?AMBER:INK,true),5);
+            add(c,text(f.detail,13,MUTED,false),f.action==null?0:7);
+            if(f.action!=null)add(c,button("관련 설정 열기",NAVY,()->open(f.action)),0);
+        }
     }
 }
