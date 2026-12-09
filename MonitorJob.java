@@ -24,13 +24,23 @@ public class MonitorJob extends JobService {
         c.getSystemService(JobScheduler.class).cancel(ID);
     }
     static boolean enabled(Context c){return c.getSharedPreferences(PREF,0).getBoolean("enabled",false);}
+    static String notificationText(int suspicious, int appWarnings, int deviceWarnings){
+        if(suspicious>0)return "의심 설치 "+suspicious+"개 · 앱 경고 총 "+appWarnings+"개";
+        if(appWarnings==0)return "기기 설정 확인 "+deviceWarnings+"개 · 앱 경고 없음";
+        if(deviceWarnings==0)return "앱 경고 "+appWarnings+"개";
+        return "앱 경고 "+appWarnings+"개 · 기기 설정 확인 "+deviceWarnings+"개";
+    }
+    static String warningFingerprint(String title,String detail){
+        return title+"\n"+detail.replace("\n이전 정상 점검 이후의 설치 기록","")
+            .replace("\n이전 목록에 없던 앱 (새 설치로 단정할 수 없음)","");
+    }
     @Override public boolean onStartJob(JobParameters p){
         if(!enabled(this))return false;
         worker=new Thread(()->{
             try{
                 Scan.Result r=Scan.run(this);
                 List<String> warnings=new ArrayList<>();
-                for(Scan.Finding f:r.findings)if(f.warning)warnings.add(f.title+"\n"+f.detail);
+                for(Scan.Finding f:r.findings)if(f.warning)warnings.add(warningFingerprint(f.title,f.detail));
                 Collections.sort(warnings);
                 String fp=String.join("\n---\n",warnings);
                 android.content.SharedPreferences prefs=getSharedPreferences(PREF,0);
@@ -41,7 +51,7 @@ public class MonitorJob extends JobService {
                     if(nm.areNotificationsEnabled()){
                         channel(this);
                         PendingIntent pi=PendingIntent.getActivity(this,0,new Intent(this,MainActivity.class),PendingIntent.FLAG_IMMUTABLE|PendingIntent.FLAG_UPDATE_CURRENT);
-                        nm.notify(ID,new Notification.Builder(this,CHANNEL).setSmallIcon(android.R.drawable.ic_lock_lock).setContentTitle("폰쉴드 · 보안 점검 항목 변경").setContentText("확인할 항목 "+warnings.size()+"개 · 앱에서 상세 확인").setContentIntent(pi).setAutoCancel(true).build());
+                        nm.notify(ID,new Notification.Builder(this,CHANNEL).setSmallIcon(android.R.drawable.ic_lock_lock).setContentTitle("폰쉴드 1.2.2 · 점검 결과 변경").setContentText(notificationText(r.suspiciousInstalls,r.high+r.review,r.settingsWarnings())).setContentIntent(pi).setAutoCancel(true).build());
                         prefs.edit().putString("fingerprint",fp).apply();
                     }
                 }else if(warnings.isEmpty())prefs.edit().putString("fingerprint",fp).apply();

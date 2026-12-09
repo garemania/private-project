@@ -45,6 +45,36 @@ public class RiskRulesTest {
         t("legitimate default change is not labelled confirmed interception",DEFAULT_CHANGED,DIALER,STORE,0,true);
         t("sensitive default change triggers high warning",CHANGED_DEFAULT_AND_CONTROL,DEFAULT_SMS|NOTIFY|INTERNET,UNVERIFIED,0,true);
         t("first scan is not a verified default change",NONE,DIALER,UNVERIFIED,0,false);
+        expect("store installer overrides conflicting file hint",STORE,origin(false,true,"com.android.vending",true));
+        expect("Galaxy installer overrides conflicting file hint",STORE,origin(false,true,"com.sec.android.app.samsungapps",true));
+        expect("explicit file source can be present without installer",FILE,origin(false,true,null,true));
+        expect("failed query is not positive file origin",UNVERIFIED,origin(false,false,null,true));
+        expect("system version never treated as file origin",SYSTEM,origin(true,true,null,true));
+        long now=1_800_000_000_000L;
+        expect("current install record",true,recentInstall(STORE,now,now));
+        expect("seven day inclusive cutoff",true,recentInstall(STORE,now-RECENT_INSTALL_WINDOW_MS,now));
+        expect("older than window",false,recentInstall(STORE,now-RECENT_INSTALL_WINDOW_MS-1,now));
+        expect("unknown zero install date",false,recentInstall(UNVERIFIED,0,now));
+        expect("future install date",false,recentInstall(Origin.OTHER_INSTALLER,now+1,now));
+        expect("system image install not listed as new app",false,recentInstall(SYSTEM,now,now));
+        expect("first scan is not since last scan",false,installedSince(now-10,0,now));
+        expect("previously unseen old app was not installed since latest scan",false,installedSince(now-20,now-10,now));
+        expect("timestamp equal to previous scan doesn't prove a change",false,installedSince(now-20,now-20,now));
+        expect("clock skew does not prove install since last scan",false,installedSince(now+10,now-20,now));
+        expect("recent install with prior complete baseline",true,installedSince(now-5,now-10,now));
+        expect("recent camera plus no source remains benign",NONE,signal(CAMERA|INTERNET,UNVERIFIED,0,false,true));
+        expect("recent explicit file install plus camera is context only",FILE_INSTALL,signal(CAMERA|INTERNET,FILE,0,false,true));
+        Signal audit=signal(ACCESS|INTERNET,FILE,0,false,true);
+        expect("active access and file source needs review",CONTROL_FROM_OTHER_INSTALLER,audit);
+        expect("classify file plus active access as suspicious",true,suspiciousInstall(FILE,audit));
+        expect("multiple active controls on recent file install raises priority",RECENT_EXTERNAL_MULTIPLE_CONTROLS,signal(ACCESS|NOTIFY|INTERNET,FILE,0,false,true));
+        expect("old same combination retains original review level",CONTROL_FROM_OTHER_INSTALLER,signal(ACCESS|NOTIFY|INTERNET,FILE,0,false,false));
+        expect("recent store install is not escalated by accessibility and notifications",NONE,signal(ACCESS|NOTIFY|INTERNET,STORE,0,false,true));
+        expect("recent missing-source app not escalated without independent risk",NONE,signal(ACCESS|NOTIFY|INTERNET,UNVERIFIED,0,false,true));
+        expect("missing-source existing strong risk still shown",CONTROL_AND_PHONE_DATA,signal(ACCESS|SMS|INTERNET,UNVERIFIED,0,false,true));
+        expect("missing source alone doesn't label a warning a suspicious installation",false,suspiciousInstall(UNVERIFIED,CONTROL_AND_PHONE_DATA));
+        expect("file-origin declaration isn't an active control warning",false,suspiciousInstall(FILE,REDIRECTION_DECLARED));
+        expect("default change only isn't suspicious installation",false,suspiciousInstall(FILE,DEFAULT_CHANGED));
         System.out.println("Risk rules: "+n+" passed");
     }
 }
