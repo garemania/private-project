@@ -15,11 +15,21 @@ import static com.phoneshield.security.RiskRules.*;
 final class Scan {
     static final class Finding {
         final String title, detail; final boolean warning; final Intent action;
-        Finding(String t,String d,boolean w,Intent a){title=t;detail=d;warning=w;action=a;}
+        final String packageName;
+        final long installedAt;
+        final int severity;
+        Finding(String t,String d,boolean w,Intent a){
+            this(t,d,w,a,null,0,w?1:0);
+        }
+        Finding(String t,String d,boolean w,Intent a,String pkg,long installedAt,int severity){
+            title=t;detail=d;warning=w;action=a;packageName=pkg;
+            this.installedAt=installedAt;this.severity=severity;
+        }
     }
     static final class Result {
-        final List<Finding> findings=new ArrayList<>(); int apps, high, review; boolean incomplete;
+        final List<Finding> findings=new ArrayList<>(); int apps, high, review, info, originUnknown, recent, suspiciousInstalls; boolean incomplete;
         int warnings(){int n=0;for(Finding f:findings)if(f.warning)n++;return n;}
+        int settingsWarnings(){return Math.max(0,warnings()-high-review);}
         void add(String t,String d,boolean w,Intent a){findings.add(new Finding(t,d,w,a));}
     }
     static Intent settings(String a){return new Intent(a);}
@@ -50,7 +60,7 @@ final class Scan {
     static String readDefault(Result r, SharedPreferences p, SharedPreferences.Editor e,String key,String current){
         if(current==null){r.add("기본 앱 정보 확인 불가",key+" · 시스템 설정에서 직접 확인하세요.",false,settings(DEFAULTS));r.incomplete=true;return null;}
         String first=p.getString(key,null);if(first==null)e.putString(key,current);
-        if(first!=null&&!first.equals(current))r.add("기본 앱 변경 감지",key+" : "+first+" → "+current+"\n첫 검사 기준과 다릅니다. 직접 변경한 것인지 확인하세요.",true,settings(DEFAULTS));
+        if(first!=null&&!first.equals(current))r.add("기본 앱 변경 감지",key+" : "+first+" → "+current+"\n첫 검사 기준과 다릅니다. 직접 변경한 것인지 확인하세요.",false,settings(DEFAULTS));
         return first;
     }
     static synchronized Result run(Context c){
@@ -73,6 +83,7 @@ final class Scan {
         r.add("원격 제어 점검","활성 접근성: "+(accessOK?access.size():"확인 불가")+"개 / 활성 기기 관리자: "+(adminOK?admins.size():"확인 불가")+"개. 정상 보조 기능도 포함됩니다.",false,settings(Settings.ACTION_ACCESSIBILITY_SETTINGS));
         if(!accessOK||!adminOK||!notifyOK||!redirectOK)r.incomplete=true;
         Set<String> seen=new HashSet<>();boolean baseline=prev.getBoolean("initialized",false);
+        long now=System.currentTimeMillis(), lastComplete=baseline?prev.getLong("lastCompleteAt",0):0;
         try{
             for(PackageInfo p:pm.getInstalledPackages(PackageManager.GET_PERMISSIONS)){
                 if(p.applicationInfo==null||p.packageName.equals(c.getPackageName()))continue;
@@ -86,34 +97,62 @@ final class Scan {
                 }
                 if(access.contains(pkg))flags|=ACCESS;if(admins.contains(pkg))flags|=ADMIN;if(notification.contains(pkg))flags|=NOTIFY;if(redirect.contains(pkg))flags|=REDIRECT;
                 if(pkg.equals(dialer))flags|=DIALER;if(pkg.equals(sms))flags|=DEFAULT_SMS;
-                String installer=null;boolean sourceRead=true;
-                try{installer=Build.VERSION.SDK_INT>=30?pm.getInstallSourceInfo(pkg).getInstallingPackageName():pm.getInstallerPackageName(pkg);}catch(Exception ex){sourceRead=false;r.incomplete=true;}
-                boolean unusual=!system&&(!sourceRead||!Arrays.asList("com.android.vending","com.sec.android.app.samsungapps").contains(installer));
-                boolean hidden=!system&&pm.getLaunchIntentForPackage(pkg)==null;
-                String key="app."+pkg;long install=p.firstInstallTime;
-                boolean old=baseline&&prev.contains(key+".flags")&&prev.getLong(key+".time",-1)==install;
-                int added=old?(flags&~prev.getInt(key+".flags",0))&NEW_SENSITIVE:0;
-                int pending=old?(prev.getInt(key+".pending",0)|added)&flags:0;
+                String installer=null;
+                boolean sourceRead=true, recordedFileSource=false;
+                try{
+                    if(Build.VERSION.SDK_INT>=30){
+                        InstallSourceInfo sourceInfo=pm.getInstallSourceInfo(pkg);
+                        installer=sourceInfo.getInstallingPackageName();
+                        if(Build.VERSION.SDK_INT>=33){
+                            int source=sourceInfo.getPackageSource();
+                            recordedFileSource=source==PackageInstaller.PACKAGE_SOURCE_LOCAL_FILE
+                                ||source==PackageInstaller.PACKAGE_SOURCE_DOWNLOADED_FILE;
+                        }
+                    }else installer=pm.getInstallerPackageName(pkg);
+                }catch(Exception ex){sourceRead=false;}
+                Origin origin=origin(system,sourceRead,installer,recordedFileSource);
+                if(origin==Origin.UNVERIFIED)r.originUnknown++;
+                String key="app."+pkg;
+                long install=p.firstInstallTime>0&&p.firstInstallTime<=now?p.firstInstallTime:0;
+                boolean wasSeen=baseline&&prev.contains(key+".flags");
+                boolean sameInstall=wasSeen&&install>0&&prev.getLong(key+".time",-1)==install;
+                boolean recent=recentInstall(origin,install,now);
+                boolean freshSinceScan=!system&&!sameInstall&&installedSince(install,lastComplete,now);
+                if(recent)r.recent++;
+                int added=sameInstall?(flags&~prev.getInt(key+".flags",0))&NEW_SENSITIVE:0;
+                int pending=sameInstall?(prev.getInt(key+".pending",0)|added)&flags:0;
                 boolean changed=(pkg.equals(dialer)&&oldDialer!=null&&!pkg.equals(oldDialer))||(pkg.equals(sms)&&oldSms!=null&&!pkg.equals(oldSms));
-                int risk=level(flags,unusual,hidden,pending,changed);
+                Signal signal=signal(flags,origin,pending,changed,recent);
                 // Never persist a partial privilege snapshot; that would manufacture changes later.
                 if(!r.incomplete){edit.putLong(key+".time",install).putInt(key+".flags",flags).putInt(key+".pending",pending);}
-                if(risk==0)continue;
-                if(risk==2)r.high++;else r.review++;
-                String source=system?"시스템 앱":(!sourceRead?"조회 제한":installer==null?"출처 기록 없음":installer);
-                String detail=pkg+"\n설치 출처: "+source+"\n설치 날짜: "+java.text.DateFormat.getDateTimeInstance().format(new java.util.Date(install))+"\n권한/기능: "+labels(flags);
-                if(hidden)detail+="\n일반 실행 아이콘 없음 (정상 보조 앱도 해당 가능)";
-                if(baseline&&!old)detail+="\n이전 검사 기준에 없던 앱";
-                if(pending!=0)detail+="\n이전 검사 후 새로 확인된 권한: "+labels(pending);
-                if(changed)detail+="\n기본 통화/문자 앱 변경";
-                detail+="\n위험 신호 조합이며 악성코드 확정 또는 실제 탈취 확인은 아닙니다.";
-                r.add((risk==2?"우선 점검 · ":"추가 확인 · ")+pm.getApplicationLabel(p.applicationInfo),detail,true,app(pkg));
+                if(signal==Signal.NONE&&!recent)continue;
+                int risk=signal.level;
+                boolean suspicious=suspiciousInstall(origin,signal);
+                if(suspicious)r.suspiciousInstalls++;
+                if(risk==2)r.high++;else if(risk==1)r.review++;else r.info++;
+                String source=origin==Origin.SYSTEM?"시스템 앱":origin==Origin.STORE?
+                    ("com.android.vending".equals(installer)?"Google Play":"Galaxy Store"):
+                    origin==Origin.FILE?"파일 설치 기록":origin==Origin.OTHER_INSTALLER?"다른 설치 프로그램 ("+installer+")":"확인 불가";
+                String detail="근거: "+(signal==Signal.NONE?"최근 7일 이내의 설치 기록이며 위험 조합은 확인되지 않음":signal.reason)
+                    +"\n설치 출처: "+source+"\n최초 설치 기록: "+
+                    (install==0?"확인 불가":java.text.DateFormat.getDateTimeInstance().format(new java.util.Date(install)))+
+                    "\n권한/기능: "+(flags==0?"해당 없음":labels(flags))+"\n패키지: "+pkg;
+                if(freshSinceScan)detail+="\n이전 정상 점검 이후의 설치 기록";
+                else if(baseline&&!wasSeen&&!system)detail+="\n이전 목록에 없던 앱 (새 설치로 단정할 수 없음)";
+                if(pending!=0)detail+="\n이전 검사 후 추가: "+labels(pending);
+                if(changed&&signal!=Signal.DEFAULT_CHANGED)detail+="\n기본 전화/문자 앱 변경";
+                if(risk>0)detail+="\n설치 기록과 권한 신호입니다. 악성 앱이나 실제 탈취가 확인된 것은 아닙니다.";
+                String prefix=suspicious?"의심 설치 · ":risk==2?"우선 점검 · ":risk==1?"추가 확인 · ":recent?"최근 설치 · ":"앱 참고 · ";
+                CharSequence label;
+                try{label=pm.getApplicationLabel(p.applicationInfo);}catch(Exception ex){label=pkg;}
+                r.findings.add(new Finding(prefix+label,detail,risk>0,app(pkg),pkg,install,risk));
             }
         }catch(Exception ex){r.incomplete=true;appsOK=false;}
-        if(appsOK&&!r.incomplete){for(String k:prev.getAll().keySet())if(k.startsWith("app.")&&k.endsWith(".flags")){String pkg=k.substring(4,k.length()-6);if(!seen.contains(pkg))edit.remove(k).remove("app."+pkg+".time").remove("app."+pkg+".pending");}edit.putBoolean("initialized",true).apply();}
+        if(appsOK&&!r.incomplete){for(String k:prev.getAll().keySet())if(k.startsWith("app.")&&k.endsWith(".flags")){String pkg=k.substring(4,k.length()-6);if(!seen.contains(pkg))edit.remove(k).remove("app."+pkg+".time").remove("app."+pkg+".pending");}edit.putBoolean("initialized",true).putLong("lastCompleteAt",now).apply();}
+        if(r.originUnknown>0)r.add("설치 출처 확인 불가",r.originUnknown+"개 앱의 출처를 확인할 수 없었습니다. 출처 미확인 자체는 위험 경고로 세지 않습니다.",false,null);
         r.add("권한 변화 추적",baseline?"이전 검사와 비교합니다. 추가된 권한은 해제될 때까지 기록합니다.":"첫 정상 완료 검사가 기준입니다. 이전 설치나 권한 부여 이력은 복원할 수 없습니다.",false,null);
         r.add("보안 업데이트","보안 패치 날짜: "+Build.VERSION.SECURITY_PATCH,false,settings(Settings.ACTION_SETTINGS));
-        if(r.incomplete)r.add("일부 검사 미완료","일부 정보를 읽지 못했습니다. 위험이 없다는 뜻이 아닙니다. 이전 비교 기준은 유지합니다.",true,null);
+        if(r.incomplete)r.add("일부 검사 미완료","일부 정보를 읽지 못했습니다. 위험이 없다는 뜻이 아닙니다. 이전 비교 기준은 유지합니다.",false,null);
         return r;
     }
 }
