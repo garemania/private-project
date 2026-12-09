@@ -5,9 +5,12 @@ import android.content.*;
 import android.content.pm.*;
 import android.os.Build;
 import android.provider.Settings;
+import android.provider.Telephony;
+import android.telecom.TelecomManager;
 import android.view.accessibility.AccessibilityManager;
 import android.accessibilityservice.AccessibilityServiceInfo;
 import java.util.*;
+import static com.phoneshield.security.RiskRules.*;
 
 final class Scan {
     static final class Finding {
@@ -15,61 +18,102 @@ final class Scan {
         Finding(String t,String d,boolean w,Intent a){title=t;detail=d;warning=w;action=a;}
     }
     static final class Result {
-        final List<Finding> findings = new ArrayList<>(); int apps; boolean incomplete;
-        int warnings(){int n=0; for(Finding f:findings)if(f.warning)n++;return n;}
+        final List<Finding> findings=new ArrayList<>(); int apps, high, review; boolean incomplete;
+        int warnings(){int n=0;for(Finding f:findings)if(f.warning)n++;return n;}
         void add(String t,String d,boolean w,Intent a){findings.add(new Finding(t,d,w,a));}
     }
-    static Intent settings(String action){return new Intent(action);}
-    static Intent app(String pkg){return new Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS,android.net.Uri.parse("package:"+pkg));}
-    static Result run(Context c){
-        Result r = new Result();
-        try {
-            KeyguardManager k=c.getSystemService(KeyguardManager.class);
-            boolean safe=k!=null&&k.isDeviceSecure();
-            r.add("화면 잠금",safe?"PIN·패턴·비밀번호 잠금 사용 중":"보안 화면 잠금을 설정하세요.",!safe,settings(Settings.ACTION_SECURITY_SETTINGS));
-        }catch(Exception e){r.incomplete=true;}
-        try {
-            boolean adb=Settings.Global.getInt(c.getContentResolver(),Settings.Global.ADB_ENABLED,0)==1;
-            r.add("USB 디버깅",adb?"사용 중 · 필요하지 않으면 끄세요.":"활성화 신호 없음",adb,settings(Settings.ACTION_APPLICATION_DEVELOPMENT_SETTINGS));
-        }catch(Exception e){r.incomplete=true;}
-        try {
-            AccessibilityManager am=c.getSystemService(AccessibilityManager.class);
-            List<AccessibilityServiceInfo> list=am.getEnabledAccessibilityServiceList(AccessibilityServiceInfo.FEEDBACK_ALL_MASK);
-            for(AccessibilityServiceInfo info:list){
-                String name=info.getId();
-                try{name=info.getResolveInfo().loadLabel(c.getPackageManager()).toString()+" · "+info.getId();}catch(Exception ignored){}
-                r.add("접근성 서비스 사용 중",name+"\n본인이 활성화한 서비스인지 확인하세요.",true,settings(Settings.ACTION_ACCESSIBILITY_SETTINGS));
-            }
-            if(list.isEmpty())r.add("접근성 서비스","활성 서비스 없음",false,settings(Settings.ACTION_ACCESSIBILITY_SETTINGS));
-        }catch(Exception e){r.incomplete=true;}
-        try {
-            DevicePolicyManager d=c.getSystemService(DevicePolicyManager.class);
-            List<ComponentName> admins=d.getActiveAdmins();
-            if(admins!=null)for(ComponentName a:admins)r.add("기기 관리자 활성",a.getPackageName()+" · 본인이 승인했는지 확인",true,settings(Settings.ACTION_SECURITY_SETTINGS));
-            if(admins==null||admins.isEmpty())r.add("기기 관리자","활성 관리자 없음(현재 사용자 기준)",false,settings(Settings.ACTION_SECURITY_SETTINGS));
-        }catch(Exception e){r.incomplete=true;}
-        try {
-            PackageManager pm=c.getPackageManager();
-            Set<String> sensitive=new LinkedHashSet<>(Arrays.asList("android.permission.READ_SMS","android.permission.RECEIVE_SMS","android.permission.SEND_SMS","android.permission.READ_CALL_LOG","android.permission.RECORD_AUDIO","android.permission.CAMERA","android.permission.READ_CONTACTS","android.permission.ACCESS_FINE_LOCATION"));
+    static Intent settings(String a){return new Intent(a);}
+    static Intent app(String p){return new Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS,android.net.Uri.parse("package:"+p));}
+    static final String DEFAULTS="android.settings.MANAGE_DEFAULT_APPS_SETTINGS";
+    static final String NOTIFICATION="android.settings.ACTION_NOTIFICATION_LISTENER_SETTINGS";
+    static final String PREF="risk_snapshot_v1";
+    static boolean has(int f,int m){return (f&m)!=0;}
+    static int permission(String p){
+        switch(p){
+            case "android.permission.CAMERA":return CAMERA;
+            case "android.permission.RECORD_AUDIO":return MIC;
+            case "android.permission.READ_SMS":case "android.permission.RECEIVE_SMS":case "android.permission.SEND_SMS":return SMS;
+            case "android.permission.READ_CALL_LOG":case "android.permission.WRITE_CALL_LOG":case "android.permission.CALL_PHONE":case "android.permission.ANSWER_PHONE_CALLS":return CALL;
+            case "android.permission.READ_CONTACTS":return CONTACT;
+            case "android.permission.ACCESS_FINE_LOCATION":case "android.permission.ACCESS_COARSE_LOCATION":case "android.permission.ACCESS_BACKGROUND_LOCATION":return LOCATION;
+            case "android.permission.INTERNET":return INTERNET;
+            default:return 0;
+        }
+    }
+    static String labels(int f){
+        String[] names={"카메라","마이크","문자","통화 관련","연락처","위치","접근성 활성","기기 관리자 활성","알림 접근 설정","통화 전환 서비스 선언","화면 덮기 선언","외부 앱 설치 선언","인터넷","기본 전화 앱","기본 문자 앱"};
+        List<String> a=new ArrayList<>();for(int i=0;i<names.length;i++)if((f&(1<<i))!=0)a.add(names[i]);return String.join(", ",a);
+    }
+    static void addServiceCandidates(PackageManager pm,Set<String> out,String action,String binding){
+        for(ResolveInfo ri:pm.queryIntentServices(new Intent(action),0))if(ri.serviceInfo!=null&&binding.equals(ri.serviceInfo.permission))out.add(ri.serviceInfo.packageName);
+    }
+    static String readDefault(Result r, SharedPreferences p, SharedPreferences.Editor e,String key,String current){
+        if(current==null){r.add("기본 앱 정보 확인 불가",key+" · 시스템 설정에서 직접 확인하세요.",false,settings(DEFAULTS));r.incomplete=true;return null;}
+        String first=p.getString(key,null);if(first==null)e.putString(key,current);
+        if(first!=null&&!first.equals(current))r.add("기본 앱 변경 감지",key+" : "+first+" → "+current+"\n첫 검사 기준과 다릅니다. 직접 변경한 것인지 확인하세요.",true,settings(DEFAULTS));
+        return first;
+    }
+    static synchronized Result run(Context c){
+        Result r=new Result();PackageManager pm=c.getPackageManager();
+        SharedPreferences prev=c.getSharedPreferences(PREF,0);SharedPreferences.Editor edit=prev.edit();
+        Set<String> access=new HashSet<>(),admins=new HashSet<>(),notification=new HashSet<>(),redirect=new HashSet<>();
+        boolean accessOK=true,adminOK=true,notifyOK=true,redirectOK=true,appsOK=true;
+        try{KeyguardManager k=c.getSystemService(KeyguardManager.class);boolean locked=k!=null&&k.isDeviceSecure();r.add("화면 잠금",locked?"보안 잠금 설정됨":"보안 잠금을 설정하세요.",!locked,settings(Settings.ACTION_SECURITY_SETTINGS));}catch(Exception ex){r.incomplete=true;}
+        try{boolean adb=Settings.Global.getInt(c.getContentResolver(),Settings.Global.ADB_ENABLED,0)==1;r.add("USB 디버깅",adb?"활성화됨. 사용하지 않으면 끄세요.":"활성화 신호 없음",adb,settings(Settings.ACTION_APPLICATION_DEVELOPMENT_SETTINGS));}catch(Exception ex){r.incomplete=true;}
+        try{AccessibilityManager am=c.getSystemService(AccessibilityManager.class);for(AccessibilityServiceInfo i:am.getEnabledAccessibilityServiceList(AccessibilityServiceInfo.FEEDBACK_ALL_MASK)){if(i.getResolveInfo()!=null&&i.getResolveInfo().serviceInfo!=null)access.add(i.getResolveInfo().serviceInfo.packageName);else{ComponentName cn=ComponentName.unflattenFromString(i.getId());if(cn!=null)access.add(cn.getPackageName());else accessOK=false;}}}catch(Exception ex){accessOK=false;}
+        try{DevicePolicyManager d=c.getSystemService(DevicePolicyManager.class);List<ComponentName> a=d.getActiveAdmins();if(a!=null)for(ComponentName x:a)admins.add(x.getPackageName());}catch(Exception ex){adminOK=false;}
+        try{String raw=Settings.Secure.getString(c.getContentResolver(),"enabled_notification_listeners");if(raw!=null)for(String s:raw.split(":")){if(s.isEmpty())continue;ComponentName cn=ComponentName.unflattenFromString(s);if(cn!=null)notification.add(cn.getPackageName());else notifyOK=false;}}catch(Exception ex){notifyOK=false;}
+        if(Build.VERSION.SDK_INT>=29)try{addServiceCandidates(pm,redirect,"android.telecom.CallRedirectionService","android.permission.BIND_CALL_REDIRECTION_SERVICE");}catch(Exception ex){redirectOK=false;}
+        String dialer=null,sms=null,oldDialer=null,oldSms=null,systemDialer=null;
+        try{TelecomManager tm=c.getSystemService(TelecomManager.class);dialer=tm.getDefaultDialerPackage();if(Build.VERSION.SDK_INT>=29)systemDialer=tm.getSystemDialerPackage();oldDialer=readDefault(r,prev,edit,"전화",dialer);}catch(Exception ex){r.incomplete=true;}
+        try{sms=Telephony.Sms.getDefaultSmsPackage(c);oldSms=readDefault(r,prev,edit,"문자",sms);}catch(Exception ex){r.incomplete=true;}
+        r.add("전화 가로채기 점검","현재 기본 전화: "+(dialer==null?"확인 불가":dialer)+"\n기본 문자: "+(sms==null?"확인 불가":sms)+"\n통화 전환 서비스 선언 앱: "+(redirectOK?redirect.size():"확인 불가")+"\n실제 통화 전환 활성 여부 및 착신 전환은 직접 확인해야 합니다.",false,settings(DEFAULTS));
+        if(dialer!=null&&systemDialer!=null&&!dialer.equals(systemDialer))r.add("기본 전화 앱 확인","시스템 전화 앱과 다른 앱이 기본 전화 앱입니다. 정상 변경일 수 있습니다.",false,settings(DEFAULTS));
+        r.add("알림 접근 점검","설정에서 읽은 허용 앱: "+(notifyOK?notification.size():"확인 불가")+"개. OS에 따라 정보가 제한될 수 있으며 실제 알림 수집 여부는 확인하지 않습니다.",false,settings(Settings.ACTION_NOTIFICATION_LISTENER_SETTINGS));
+        r.add("원격 제어 점검","활성 접근성: "+(accessOK?access.size():"확인 불가")+"개 / 활성 기기 관리자: "+(adminOK?admins.size():"확인 불가")+"개. 정상 보조 기능도 포함됩니다.",false,settings(Settings.ACTION_ACCESSIBILITY_SETTINGS));
+        if(!accessOK||!adminOK||!notifyOK||!redirectOK)r.incomplete=true;
+        Set<String> seen=new HashSet<>();boolean baseline=prev.getBoolean("initialized",false);
+        try{
             for(PackageInfo p:pm.getInstalledPackages(PackageManager.GET_PERMISSIONS)){
-                if(p.applicationInfo==null || (p.applicationInfo.flags&ApplicationInfo.FLAG_SYSTEM)!=0 || p.packageName.equals(c.getPackageName()))continue;
-                r.apps++;
-                List<String> notes=new ArrayList<>(); List<String> granted=new ArrayList<>();
-                if(p.requestedPermissions!=null && p.requestedPermissionsFlags!=null)for(int i=0;i<p.requestedPermissions.length && i<p.requestedPermissionsFlags.length;i++){
-                    String permission=p.requestedPermissions[i];
-                    if(sensitive.contains(permission)&&(p.requestedPermissionsFlags[i]&PackageInfo.REQUESTED_PERMISSION_GRANTED)!=0)granted.add(permission.substring(permission.lastIndexOf('.')+1));
-                    if(permission.equals("android.permission.REQUEST_INSTALL_PACKAGES")||permission.equals("android.permission.SYSTEM_ALERT_WINDOW"))notes.add(permission.endsWith("REQUEST_INSTALL_PACKAGES")?"외부 앱 설치 권한 선언":"다른 앱 위 표시 권한 선언");
+                if(p.applicationInfo==null||p.packageName.equals(c.getPackageName()))continue;
+                String pkg=p.packageName;boolean system=(p.applicationInfo.flags&(ApplicationInfo.FLAG_SYSTEM|ApplicationInfo.FLAG_UPDATED_SYSTEM_APP))!=0;
+                if(system&&!access.contains(pkg)&&!admins.contains(pkg)&&!notification.contains(pkg)&&!redirect.contains(pkg)&&!pkg.equals(dialer)&&!pkg.equals(sms))continue;
+                r.apps++;seen.add(pkg);int flags=0;
+                if(p.requestedPermissions!=null)for(int i=0;i<p.requestedPermissions.length;i++){
+                    String q=p.requestedPermissions[i];if(q.equals("android.permission.SYSTEM_ALERT_WINDOW"))flags|=OVERLAY;
+                    if(q.equals("android.permission.REQUEST_INSTALL_PACKAGES"))flags|=INSTALL;
+                    if(p.requestedPermissionsFlags!=null&&i<p.requestedPermissionsFlags.length&&(p.requestedPermissionsFlags[i]&PackageInfo.REQUESTED_PERMISSION_GRANTED)!=0)flags|=permission(q);
                 }
-                String installer=null; boolean sourceKnown=true;
-                try{installer=Build.VERSION.SDK_INT>=30?pm.getInstallSourceInfo(p.packageName).getInstallingPackageName():pm.getInstallerPackageName(p.packageName);}catch(Exception e){sourceKnown=false;}
-                if(sourceKnown && installer==null)notes.add("설치 출처 정보 없음");
-                else if(sourceKnown && !Arrays.asList("com.android.vending","com.sec.android.app.samsungapps").contains(installer))notes.add("설치 출처: "+installer);
-                if(!granted.isEmpty())notes.add("허용된 민감 권한: "+String.join(", ",granted));
-                if(!notes.isEmpty())r.add(pm.getApplicationLabel(p.applicationInfo).toString(),p.packageName+"\n"+String.join("\n",notes)+"\n정상 앱에도 해당할 수 있습니다.",true,app(p.packageName));
+                if(access.contains(pkg))flags|=ACCESS;if(admins.contains(pkg))flags|=ADMIN;if(notification.contains(pkg))flags|=NOTIFY;if(redirect.contains(pkg))flags|=REDIRECT;
+                if(pkg.equals(dialer))flags|=DIALER;if(pkg.equals(sms))flags|=DEFAULT_SMS;
+                String installer=null;boolean sourceRead=true;
+                try{installer=Build.VERSION.SDK_INT>=30?pm.getInstallSourceInfo(pkg).getInstallingPackageName():pm.getInstallerPackageName(pkg);}catch(Exception ex){sourceRead=false;r.incomplete=true;}
+                boolean unusual=!system&&(!sourceRead||!Arrays.asList("com.android.vending","com.sec.android.app.samsungapps").contains(installer));
+                boolean hidden=!system&&pm.getLaunchIntentForPackage(pkg)==null;
+                String key="app."+pkg;long install=p.firstInstallTime;
+                boolean old=baseline&&prev.contains(key+".flags")&&prev.getLong(key+".time",-1)==install;
+                int added=old?(flags&~prev.getInt(key+".flags",0))&NEW_SENSITIVE:0;
+                int pending=old?(prev.getInt(key+".pending",0)|added)&flags:0;
+                boolean changed=(pkg.equals(dialer)&&oldDialer!=null&&!pkg.equals(oldDialer))||(pkg.equals(sms)&&oldSms!=null&&!pkg.equals(oldSms));
+                int risk=level(flags,unusual,hidden,pending,changed);
+                // Never persist a partial privilege snapshot; that would manufacture changes later.
+                if(!r.incomplete){edit.putLong(key+".time",install).putInt(key+".flags",flags).putInt(key+".pending",pending);}
+                if(risk==0)continue;
+                if(risk==2)r.high++;else r.review++;
+                String source=system?"시스템 앱":(!sourceRead?"조회 제한":installer==null?"출처 기록 없음":installer);
+                String detail=pkg+"\n설치 출처: "+source+"\n설치 날짜: "+java.text.DateFormat.getDateTimeInstance().format(new java.util.Date(install))+"\n권한/기능: "+labels(flags);
+                if(hidden)detail+="\n일반 실행 아이콘 없음 (정상 보조 앱도 해당 가능)";
+                if(baseline&&!old)detail+="\n이전 검사 기준에 없던 앱";
+                if(pending!=0)detail+="\n이전 검사 후 새로 확인된 권한: "+labels(pending);
+                if(changed)detail+="\n기본 통화/문자 앱 변경";
+                detail+="\n위험 신호 조합이며 악성코드 확정 또는 실제 탈취 확인은 아닙니다.";
+                r.add((risk==2?"우선 점검 · ":"추가 확인 · ")+pm.getApplicationLabel(p.applicationInfo),detail,true,app(pkg));
             }
-        }catch(Exception e){r.incomplete=true;}
-        r.add("보안 업데이트", "보안 패치 날짜: "+Build.VERSION.SECURITY_PATCH+"\n최신 여부는 시스템 설정에서 확인하세요.",false,settings(Settings.ACTION_SETTINGS));
-        if(r.incomplete)r.add("일부 검사 미완료","기기 정책 또는 OS 제한으로 일부 정보에 접근하지 못했습니다.",true,null);
+        }catch(Exception ex){r.incomplete=true;appsOK=false;}
+        if(appsOK&&!r.incomplete){for(String k:prev.getAll().keySet())if(k.startsWith("app.")&&k.endsWith(".flags")){String pkg=k.substring(4,k.length()-6);if(!seen.contains(pkg))edit.remove(k).remove("app."+pkg+".time").remove("app."+pkg+".pending");}edit.putBoolean("initialized",true).apply();}
+        r.add("권한 변화 추적",baseline?"이전 검사와 비교합니다. 추가된 권한은 해제될 때까지 기록합니다.":"첫 정상 완료 검사가 기준입니다. 이전 설치나 권한 부여 이력은 복원할 수 없습니다.",false,null);
+        r.add("보안 업데이트","보안 패치 날짜: "+Build.VERSION.SECURITY_PATCH,false,settings(Settings.ACTION_SETTINGS));
+        if(r.incomplete)r.add("일부 검사 미완료","일부 정보를 읽지 못했습니다. 위험이 없다는 뜻이 아닙니다. 이전 비교 기준은 유지합니다.",true,null);
         return r;
     }
 }
